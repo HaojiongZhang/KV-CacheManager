@@ -53,7 +53,11 @@ public:
     }
 
     void download(Slot slot, std::byte* page) override {
-        std::memcpy(page, gpu_address(slot), shape_.page_bytes);
+        download_range(slot, 0, shape_.page_bytes, page);
+    }
+
+    void download_range(Slot slot, std::size_t offset, std::size_t bytes, std::byte* page) override {
+        std::memcpy(page, static_cast<std::byte*>(gpu_address(slot)) + offset, bytes);
     }
 
     void* gpu_address(Slot slot) override {
@@ -77,6 +81,10 @@ std::size_t Layout::page_bytes() const {
     return multiply(bytes, element_bytes);
 }
 
+std::size_t Layout::slot_bytes() const {
+    return multiply(page_bytes(), layers_per_slot());
+}
+
 std::size_t PoolShape::gpu_bytes() const {
     if (!page_bytes || !gpu_slots) {
         throw std::invalid_argument("GPU slots and page bytes must be positive");
@@ -92,10 +100,20 @@ std::unique_ptr<Backend> make_cpu_backend(PoolShape shape) {
     return std::make_unique<CpuBackend>(shape);
 }
 
+void Backend::download_range(Slot slot, std::size_t offset, std::size_t bytes, std::byte* page) {
+    if (offset == 0 && bytes == shape_.page_bytes) {
+        download(slot, page);
+        return;
+    }
+    std::vector<std::byte> staging(shape_.page_bytes);
+    download(slot, staging.data());
+    std::memcpy(page, staging.data() + offset, bytes);
+}
+
 Cache::Cache(Layout layout, std::unique_ptr<Backend> backend)
     : layout_(layout), backend_(std::move(backend)) {
-    if (!backend_ || backend_->shape().page_bytes != layout_.page_bytes()) {
-        throw std::invalid_argument("KV layout and backend page sizes must match");
+    if (!backend_ || backend_->shape().page_bytes != layout_.slot_bytes()) {
+        throw std::invalid_argument("KV layout and backend slot sizes must match");
     }
     backend_->shape().gpu_bytes();
     backend_->shape().host_bytes();
@@ -122,6 +140,16 @@ void Cache::require_readable(const Request& request, const Block& block) {
     }
 }
 
+Block Cache::layer_view(const Block& slot, std::size_t index, std::size_t pins) const {
+    auto block = slot;
+    const auto layer_in_slot = index % layout_.layers_per_slot();
+    block.id += layer_in_slot;
+    block.layer = index % layout_.layers;
+    block.slot_offset = layer_in_slot * layout_.page_bytes();
+    block.pins = pins;
+    return block;
+}
+
 void Cache::start(RequestId id) {
     check_backend();
     auto [it, inserted] = requests_.try_emplace(id);
@@ -135,7 +163,9 @@ void Cache::append(RequestId id, std::size_t token_pages, const Initializer& ini
     if (!request.active) throw std::logic_error("resume the request before appending");
     const auto count = multiply(token_pages, layout_.layers);
     if (!count) return;
-    if (count > backend_->shape().gpu_slots - request.blocks.size()) {
+    const auto layers_per_slot = layout_.layers_per_slot();
+    const auto slots = count / layers_per_slot;
+    if (slots > backend_->shape().gpu_slots - request.blocks.size()) {
         throw CapacityError("request would exceed GPU capacity");
     }
     if (count > std::numeric_limits<BlockId>::max() - next_block_) {
@@ -143,15 +173,21 @@ void Cache::append(RequestId id, std::size_t token_pages, const Initializer& ini
     }
 
     const auto first = request.blocks.size();
-    request.blocks.reserve(first + count);
-    std::vector<std::byte> page(layout_.page_bytes());
-    make_room(count, &request);
+    const auto first_layer = request.layer_pins.size();
+    request.blocks.reserve(first + slots);
+    request.layer_pins.reserve(first_layer + count);
+    const auto layer_bytes = layout_.page_bytes();
+    std::vector<std::byte> page(layout_.slot_bytes());
+    make_room(slots, &request);
 
     try {
-        for (std::size_t i = 0; i < count; ++i) {
-            const Block block{next_block_++, id, i % layout_.layers,
-                              Residency::Gpu, gpu_free_.back(), std::nullopt};
-            initialize(block, page.data(), page.size());
+        for (std::size_t i = 0; i < slots; ++i) {
+            const Block block{next_block_, id, 0, Residency::Gpu, gpu_free_.back(), std::nullopt};
+            for (std::size_t layer = 0; layer < layers_per_slot; ++layer) {
+                const auto view = layer_view(block, first_layer + i * layers_per_slot + layer, 0);
+                ++next_block_;
+                initialize(view, page.data() + view.slot_offset, layer_bytes);
+            }
             const auto slot = take(gpu_free_);
             try {
                 backend_->upload(slot, page.data());
@@ -170,6 +206,7 @@ void Cache::append(RequestId id, std::size_t token_pages, const Initializer& ini
         }
         throw;
     }
+    request.layer_pins.resize(first_layer + count);
     touch(request);
 }
 
@@ -285,12 +322,14 @@ void Cache::move(Direction direction, const std::vector<Block*>& blocks) {
 
 Block Cache::block(RequestId id, std::size_t index) const {
     check_backend();
-    return requests_.at(id).blocks.at(index);
+    const auto& request = requests_.at(id);
+    return layer_view(request.blocks.at(index / layout_.layers_per_slot()), index,
+                      request.layer_pins.at(index));
 }
 
 std::size_t Cache::block_count(RequestId id) const {
     check_backend();
-    return requests_.at(id).blocks.size();
+    return requests_.at(id).layer_pins.size();
 }
 
 bool Cache::active(RequestId id) const {
@@ -301,12 +340,13 @@ bool Cache::active(RequestId id) const {
 std::vector<std::byte> Cache::read(RequestId id, std::size_t index) {
     check_backend();
     auto& request = requests_.at(id);
-    const auto& block = request.blocks.at(index);
-    require_readable(request, block);
-    if (block.pins) throw std::logic_error("wait for GPU users before reading a pinned block");
+    const auto& slot = request.blocks.at(index / layout_.layers_per_slot());
+    require_readable(request, slot);
+    if (slot.pins) throw std::logic_error("wait for GPU users before reading a pinned slot");
+    const auto block = layer_view(slot, index, 0);
     std::vector<std::byte> bytes(layout_.page_bytes());
     try {
-        backend_->download(*block.gpu_slot, bytes.data());
+        backend_->download_range(*block.gpu_slot, block.slot_offset, bytes.size(), bytes.data());
     } catch (...) {
         failed_ = true;
         throw;
@@ -318,22 +358,26 @@ std::vector<std::byte> Cache::read(RequestId id, std::size_t index) {
 void* Cache::pin(RequestId id, std::size_t index) {
     check_backend();
     auto& request = requests_.at(id);
-    auto& block = request.blocks.at(index);
-    require_readable(request, block);
-    if (block.pins == std::numeric_limits<std::size_t>::max()) {
+    auto& slot = request.blocks.at(index / layout_.layers_per_slot());
+    require_readable(request, slot);
+    if (slot.pins == std::numeric_limits<std::size_t>::max()) {
         throw std::overflow_error("block pin count exhausted");
     }
-    auto* address = backend_->gpu_address(*block.gpu_slot);
-    ++block.pins;
+    const auto block = layer_view(slot, index, 0);
+    auto* address = static_cast<std::byte*>(backend_->gpu_address(*block.gpu_slot)) + block.slot_offset;
+    ++slot.pins;
+    ++request.layer_pins.at(index);
     touch(request);
     return address;
 }
 
 void Cache::unpin(RequestId id, std::size_t index) {
     check_backend();
-    auto& block = requests_.at(id).blocks.at(index);
-    if (!block.pins) throw std::logic_error("block has no pin to release");
-    --block.pins;
+    auto& request = requests_.at(id);
+    auto& pins = request.layer_pins.at(index);
+    if (!pins) throw std::logic_error("block has no pin to release");
+    --pins;
+    --request.blocks.at(index / layout_.layers_per_slot()).pins;
 }
 
 }  // namespace kv

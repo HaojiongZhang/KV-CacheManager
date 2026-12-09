@@ -1,0 +1,15 @@
+# Compiled binaries and object files
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+paged-kv
+paged-kv-cuda
+
+# Benchmark, sweep, and trace logs
+*.log
+*.trace
+*-trace.log
+*-sweep-*.log

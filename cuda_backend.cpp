@@ -81,10 +81,15 @@ public:
     }
 
     void download(Slot slot, std::byte* page) override {
-        check(cudaMemcpyAsync(scratch_, gpu_address(slot), shape_.page_bytes,
+        download_range(slot, 0, shape_.page_bytes, page);
+    }
+
+    void download_range(Slot slot, std::size_t offset, std::size_t bytes, std::byte* page) override {
+        const auto* source = static_cast<const std::byte*>(gpu_address(slot)) + offset;
+        check(cudaMemcpyAsync(scratch_, source, bytes,
                               cudaMemcpyDeviceToHost, stream_), "cudaMemcpyAsync download");
         synchronize();
-        std::memcpy(page, scratch_, shape_.page_bytes);
+        std::memcpy(page, scratch_, bytes);
     }
 
     void* gpu_address(Slot slot) override {

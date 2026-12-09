@@ -21,8 +21,11 @@ struct Layout {
     std::size_t head_dimension = 128;
     std::size_t element_bytes = 2;
     std::size_t layers = 1;
+    bool packed = false;
 
     std::size_t page_bytes() const;
+    std::size_t layers_per_slot() const { return packed ? layers : 1; }
+    std::size_t slot_bytes() const;
 };
 
 struct PoolShape {
@@ -54,6 +57,7 @@ public:
     virtual void copy(Direction direction, const std::vector<Transfer>& plan) = 0;
     virtual void upload(Slot slot, const std::byte* page) = 0;
     virtual void download(Slot slot, std::byte* page) = 0;
+    virtual void download_range(Slot slot, std::size_t offset, std::size_t bytes, std::byte* page);
     virtual void* gpu_address(Slot slot) = 0;
 
 protected:
@@ -74,6 +78,7 @@ struct Block {
     std::optional<Slot> gpu_slot;
     std::optional<Slot> host_slot;
     std::size_t pins = 0;
+    std::size_t slot_offset = 0;
 };
 
 struct TransferStats {
@@ -86,8 +91,8 @@ struct CapacityError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Call from one host thread. Each token page adds one block per layer, in
-// layer order. A pinned GPU address stays valid until its last unpin.
+// Call from one host thread. Logical blocks are indexed in token-page, then
+// layer order. Packed layouts share one physical slot across those layers.
 class Cache {
 public:
     using Initializer = std::function<void(const Block&, std::byte*, std::size_t)>;
@@ -95,12 +100,12 @@ public:
     Cache(Layout layout, std::unique_ptr<Backend> backend);
 
     void start(RequestId id);
-    // The initializer fills the whole page and must not reenter the cache.
+    // The initializer fills one layer page and must not reenter the cache.
     void append(RequestId id, std::size_t token_pages, const Initializer& initialize);
     void pause(RequestId id);
     void resume(RequestId id);
     void finish(RequestId id);
-    void ensure_gpu_free(std::size_t slots);
+    void ensure_gpu_free(std::size_t slots);  // Counts physical slots.
 
     Block block(RequestId id, std::size_t index) const;
     std::size_t block_count(RequestId id) const;
@@ -118,6 +123,7 @@ public:
 private:
     struct Request {
         std::vector<Block> blocks;
+        std::vector<std::size_t> layer_pins;
         std::uint64_t last_access = 0;
         bool active = true;
     };
@@ -126,6 +132,7 @@ private:
     void touch(Request& request);
     static bool pinned(const Request& request);
     static void require_readable(const Request& request, const Block& block);
+    Block layer_view(const Block& slot, std::size_t index, std::size_t pins) const;
     void make_room(std::size_t slots, const Request* excluded);
     void move(Direction direction, const std::vector<Block*>& blocks);
 
