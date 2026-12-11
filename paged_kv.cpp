@@ -7,6 +7,12 @@
 #include <utility>
 
 namespace kv {
+
+void Backend::copy_exchange(const std::vector<Transfer>& offload, const std::vector<Transfer>& restore,
+                            std::size_t, bool) {
+    copy(Direction::Offload, offload);
+    copy(Direction::Restore, restore);
+}
 namespace {
 
 std::size_t multiply(std::size_t a, std::size_t b) {
@@ -29,12 +35,31 @@ Slot take(std::vector<Slot>& slots) {
     return slot;
 }
 
+class CompletedRestore final : public RestoreFence {
+public:
+    bool ready() const override { return true; }
+    void wait() const override {}
+    void wait_on(void*) const override {}
+};
+
 class CpuBackend final : public Backend {
 public:
     explicit CpuBackend(PoolShape shape)
         : Backend(shape), gpu_(shape.gpu_bytes()), host_(shape.host_bytes()) {}
 
     const char* name() const override { return "CPU emulation"; }
+    bool supports_layer_restore() const override { return true; }
+
+    std::unique_ptr<RestoreFence> submit_layer_restore(const std::vector<Transfer>& plan,
+                                                        std::size_t offset, std::size_t bytes) override {
+        auto complete = std::make_unique<CompletedRestore>();
+        for (const auto& entry : plan) {
+            auto* gpu = static_cast<std::byte*>(gpu_address(entry.gpu_slot)) + offset;
+            auto* host = host_.data() + entry.host_slot * shape_.page_bytes + offset;
+            std::memcpy(gpu, host, bytes);
+        }
+        return complete;
+    }
 
     void copy(Direction direction, const std::vector<Transfer>& plan) override {
         for (const auto& entry : plan) {
@@ -161,6 +186,7 @@ void Cache::append(RequestId id, std::size_t token_pages, const Initializer& ini
     check_backend();
     auto& request = requests_.at(id);
     if (!request.active) throw std::logic_error("resume the request before appending");
+    if (request.pending) throw std::logic_error("wait for resume before appending");
     const auto count = multiply(token_pages, layout_.layers);
     if (!count) return;
     const auto layers_per_slot = layout_.layers_per_slot();
@@ -213,12 +239,17 @@ void Cache::append(RequestId id, std::size_t token_pages, const Initializer& ini
 void Cache::pause(RequestId id) {
     check_backend();
     auto& request = requests_.at(id);
+    if (request.pending) throw std::logic_error("wait for resume before pausing");
     request.active = false;
 }
 
 void Cache::resume(RequestId id) {
     check_backend();
     auto& request = requests_.at(id);
+    if (request.pending) {
+        wait_resume(id);
+        return;
+    }
     std::vector<Block*> missing;
     for (auto& block : request.blocks) {
         if (block.residency == Residency::Host) missing.push_back(&block);
@@ -229,10 +260,159 @@ void Cache::resume(RequestId id) {
     touch(request);
 }
 
+void Cache::resume_swap(RequestId id, std::size_t chunk_slots) {
+    check_backend();
+    if (!chunk_slots) throw std::invalid_argument("swap chunk must contain at least one slot");
+    auto& request = requests_.at(id);
+    if (gpu_free() || request.pending) {
+        resume(id);
+        return;
+    }
+    std::vector<Block*> incoming;
+    for (auto& slot : request.blocks) {
+        if (slot.residency == Residency::Host) incoming.push_back(&slot);
+    }
+    if (incoming.empty()) {
+        resume(id);
+        return;
+    }
+    if (incoming.size() > backend_->shape().gpu_slots) throw CapacityError("GPU pool is too small");
+    auto victims = select_victims(incoming.size(), &request);
+    std::vector<Transfer> offload, restore;
+    offload.reserve(victims.size());
+    restore.reserve(victims.size());
+    for (std::size_t i = 0; i < victims.size(); ++i) {
+        const auto gpu = *victims[i]->gpu_slot;
+        offload.push_back({victims[i]->id, gpu, host_free_[host_free_.size() - 1 - i]});
+        restore.push_back({incoming[i]->id, gpu, *incoming[i]->host_slot});
+    }
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        backend_->copy_exchange(offload, restore, chunk_slots, true);
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+    // The cache is single-threaded. Publish the exchange only after both
+    // streams drain, and keep these GPU slots off the free list throughout.
+    host_free_.resize(host_free_.size() - victims.size());
+    for (std::size_t i = 0; i < victims.size(); ++i) {
+        victims[i]->gpu_slot.reset();
+        victims[i]->host_slot = offload[i].host_slot;
+        victims[i]->residency = Residency::Host;
+        host_free_.push_back(restore[i].host_slot);
+        incoming[i]->host_slot.reset();
+        incoming[i]->gpu_slot = restore[i].gpu_slot;
+        incoming[i]->residency = Residency::Gpu;
+    }
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto batches = 1 + (victims.size() - 1) / chunk_slots;
+    for (auto* stats : {&offloads_, &restores_}) {
+        stats->pages += victims.size();
+        stats->batches += batches;
+        stats->seconds += elapsed;  // Shared wall span for this exchange.
+    }
+    request.active = true;
+    touch(request);
+}
+
+void Cache::begin_resume(RequestId id, std::size_t lookahead) {
+    check_backend();
+    auto& request = requests_.at(id);
+    if (!layout_.packed || !backend_->supports_layer_restore()) {
+        throw std::logic_error("layer resume requires a packed cache and a layer-copy backend");
+    }
+    if (request.pending) throw std::logic_error("request is already restoring");
+    auto pending = std::make_unique<PendingResume>();
+    pending->lookahead = std::min(lookahead, layout_.layers - 1);
+    for (std::size_t i = 0; i < request.blocks.size(); ++i) {
+        if (request.blocks[i].residency == Residency::Host) pending->slots.push_back(i);
+    }
+    if (pending->slots.empty()) {
+        request.active = true;
+        touch(request);
+        return;
+    }
+
+    pending->plan.reserve(pending->slots.size());
+    pending->layers.reserve(layout_.layers);
+    make_room(pending->slots.size(), &request);
+    for (const auto i : pending->slots) {
+        auto& slot = request.blocks[i];
+        slot.gpu_slot = take(gpu_free_);
+        slot.residency = Residency::Restoring;
+        pending->plan.push_back({slot.id, *slot.gpu_slot, *slot.host_slot});
+    }
+    pending->started = std::chrono::steady_clock::now();
+    request.pending = std::move(pending);
+    request.active = true;
+    submit_through(*request.pending, request.pending->lookahead);
+    touch(request);
+}
+
+void Cache::submit_through(PendingResume& pending, std::size_t layer) {
+    const auto bytes = layout_.page_bytes();
+    try {
+        while (pending.layers.size() <= layer) {
+            pending.layers.push_back(backend_->submit_layer_restore(
+                pending.plan, pending.layers.size() * bytes, bytes));
+        }
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+}
+
+void Cache::commit_resume(Request& request) {
+    const auto& pending = *request.pending;
+    for (const auto i : pending.slots) {
+        auto& slot = request.blocks[i];
+        host_free_.push_back(*slot.host_slot);
+        slot.host_slot.reset();
+        slot.residency = Residency::Gpu;
+    }
+    restores_.seconds += std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - pending.started).count();
+    restores_.pages += pending.slots.size();
+    restores_.batches += pending.layers.size();
+    request.pending.reset();
+}
+
+bool Cache::poll_resume(RequestId id) {
+    check_backend();
+    auto& request = requests_.at(id);
+    if (!request.pending) return true;
+    const auto& fences = request.pending->layers;
+    if (fences.size() != layout_.layers) return false;
+    try {
+        if (!fences.back()->ready()) return false;
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+    commit_resume(request);
+    return true;
+}
+
+void Cache::wait_resume(RequestId id) {
+    check_backend();
+    auto& request = requests_.at(id);
+    if (!request.pending) return;
+    submit_through(*request.pending, layout_.layers - 1);
+    try {
+        request.pending->layers.back()->wait();
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+    commit_resume(request);
+}
+
 void Cache::finish(RequestId id) {
     check_backend();
     const auto& request = requests_.at(id);
     if (pinned(request)) throw std::logic_error("cannot finish a pinned request");
+    wait_resume(id);
     for (const auto& block : request.blocks) {
         if (block.gpu_slot) gpu_free_.push_back(*block.gpu_slot);
         if (block.host_slot) host_free_.push_back(*block.host_slot);
@@ -248,13 +428,16 @@ void Cache::ensure_gpu_free(std::size_t slots) {
 void Cache::make_room(std::size_t slots, const Request* excluded) {
     if (slots <= gpu_free()) return;
     if (slots > backend_->shape().gpu_slots) throw CapacityError("GPU pool is too small");
-    const auto deficit = slots - gpu_free();
+    move(Direction::Offload, select_victims(slots - gpu_free(), excluded));
+}
+
+std::vector<Block*> Cache::select_victims(std::size_t deficit, const Request* excluded) {
     if (deficit > host_free()) throw CapacityError("host pool is too small to offload");
 
     std::vector<Request*> candidates;
     for (auto& entry : requests_) {
         auto& request = entry.second;
-        if (&request != excluded && !request.active && !pinned(request)) {
+        if (&request != excluded && !request.active && !request.pending && !pinned(request)) {
             candidates.push_back(&request);
         }
     }
@@ -269,8 +452,7 @@ void Cache::make_room(std::size_t slots, const Request* excluded) {
             if (block.residency != Residency::Gpu) continue;
             victims.push_back(&block);
             if (victims.size() == deficit) {
-                move(Direction::Offload, victims);
-                return;
+                return victims;
             }
         }
     }
@@ -360,6 +542,64 @@ void* Cache::pin(RequestId id, std::size_t index) {
     auto& request = requests_.at(id);
     auto& slot = request.blocks.at(index / layout_.layers_per_slot());
     require_readable(request, slot);
+    return pin_address(request, slot, index);
+}
+
+void* Cache::pin_layer(RequestId id, std::size_t index, void* consumer_stream) {
+    check_backend();
+    auto& request = requests_.at(id);
+    auto& slot = request.blocks.at(index / layout_.layers_per_slot());
+    if (!request.pending || slot.residency != Residency::Restoring) {
+        require_readable(request, slot);
+        return pin_address(request, slot, index);
+    }
+    const auto layer = index % layout_.layers;
+    order_layer(*request.pending, layer, consumer_stream);
+    return pin_address(request, slot, index);
+}
+
+void Cache::order_layer(PendingResume& pending, std::size_t layer, void* consumer_stream) {
+    submit_through(pending, layer);
+    try {
+        pending.layers[layer]->wait_on(consumer_stream);
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+    submit_through(pending, layer + std::min(pending.lookahead, layout_.layers - 1 - layer));
+}
+
+std::vector<void*> Cache::pin_layer_pages(RequestId id, std::size_t layer, void* consumer_stream) {
+    check_backend();
+    auto& request = requests_.at(id);
+    if (!request.active) throw std::logic_error("layer access requires an active request");
+    if (layer >= layout_.layers) throw std::out_of_range("layer index out of range");
+    const auto groups = request.layer_pins.size() / layout_.layers;
+    const auto layers_per_slot = layout_.layers_per_slot();
+    const auto page_bytes = layout_.page_bytes();
+    std::vector<void*> addresses;
+    addresses.reserve(groups);
+    for (std::size_t group = 0; group < groups; ++group) {
+        const auto index = group * layout_.layers + layer;
+        const auto& slot = request.blocks[index / layers_per_slot];
+        if (!(request.pending && slot.residency == Residency::Restoring)) require_readable(request, slot);
+        if (slot.pins == std::numeric_limits<std::size_t>::max()) {
+            throw std::overflow_error("block pin count exhausted");
+        }
+        const auto offset = (index % layers_per_slot) * page_bytes;
+        addresses.push_back(static_cast<std::byte*>(backend_->gpu_address(*slot.gpu_slot)) + offset);
+    }
+    if (request.pending) order_layer(*request.pending, layer, consumer_stream);
+    for (std::size_t group = 0; group < groups; ++group) {
+        const auto index = group * layout_.layers + layer;
+        ++request.blocks[index / layers_per_slot].pins;
+        ++request.layer_pins[index];
+    }
+    touch(request);
+    return addresses;
+}
+
+void* Cache::pin_address(Request& request, Block& slot, std::size_t index) {
     if (slot.pins == std::numeric_limits<std::size_t>::max()) {
         throw std::overflow_error("block pin count exhausted");
     }
